@@ -29,12 +29,16 @@ unit ShardMM.Medium;
    the slow paths of ShardMM and when the thread exits.
 
    An empty arena (one free chunk over the whole arena) waits in EmptyArenas still committed: the next
-   new arena is taken from there without page faults. The MediumEmptyArenasCommitted most recent ones
-   always stay committed; the others, after MediumEmptyDelay ms there, return all their memory except
-   the first MediumCommitStep bytes to the system and wait in Decommitted. When the thread exits, the
-   MediumExitArenasCommitted most recent ones stay committed and the others give their memory back at
-   once: the thread that gets the heap next starts with medium blocks without page faults, and a heap
-   nobody took is trimmed down to MediumEmptyArenasCommitted (ExpirePoolReserve in ShardMM). *)
+   new arena is taken from there without page faults. The exception is an arena that empties while
+   the bins hold no other free chunk and EmptyArenas is empty: it stays in the bins, so a thread that
+   allocates and frees one medium block at a time does not move its only arena out of the bins and
+   back on every block; TrimEmptyArenas moves such an arena to EmptyArenas before it trims them. The
+   MediumEmptyArenasCommitted most recent ones always stay committed; the others, after
+   MediumEmptyDelay ms there, return all their memory except the first MediumCommitStep bytes to the
+   system and wait in Decommitted. When the thread exits, the MediumExitArenasCommitted most recent
+   ones stay committed and the others give their memory back at once: the thread that gets the heap
+   next starts with medium blocks without page faults, and a heap nobody took is trimmed down to
+   MediumEmptyArenasCommitted (ExpirePoolReserve in ShardMM). *)
 
 interface
 
@@ -304,8 +308,27 @@ var
   now: Cardinal;
   arena, next: PMediumArena;
   prev: ^PMediumArena;
+  chunk, after: PMediumChunk;
+  fl, sl: NativeUInt;
 begin
   now := GetTickCount;
+  // Empty arenas left in the bins (FreeChunk): a free chunk the size of a whole arena. They join
+  // EmptyArenas as the most recent ones
+  Mapping(SegmentSize - FirstChunkOffset, fl, sl);
+  chunk := Free[fl, sl];
+  while chunk <> nil do
+  begin
+    after := chunk.NextFree;
+    if chunk.SizeFlags and SizeMask = SegmentSize - FirstChunkOffset then
+    begin
+      RemoveFree(chunk, SegmentSize - FirstChunkOffset);
+      arena := MediumArenaOf(chunk);
+      arena.FreeTick := now;
+      arena.Next := EmptyArenas;
+      EmptyArenas := arena;
+    end;
+    chunk := after;
+  end;
   prev := @EmptyArenas;
   arena := EmptyArenas;
   while arena <> nil do
@@ -403,7 +426,12 @@ begin
   next := PMediumChunk(NativeUInt(aChunk) + size);
   if NativeUInt(next) < ArenaEnd(arena) then
     next.PrevSize := size;
-  if (arena.Used = 0) and (arena.ThreadFree = nil) then
+  // An arena that empties while the bins hold no other free chunk and no other empty arena waits
+  // stays in the bins: the next medium request would otherwise take it straight back from
+  // EmptyArenas. It plays the part of the one empty arena kept committed; TrimEmptyArenas moves it
+  // to EmptyArenas, and only ArenaEmpty calls TrimEmptyArenas while the thread is alive - hence no
+  // keeping while older empty arenas wait to be trimmed
+  if (arena.Used = 0) and (arena.ThreadFree = nil) and ((FLBitmap <> 0) or (EmptyArenas <> nil)) then
     ArenaEmpty(arena)
   else
     InsertFree(aChunk, size);

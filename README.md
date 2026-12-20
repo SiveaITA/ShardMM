@@ -233,7 +233,9 @@ Blocks from 16 KB to 1 MB.
 - **An empty arena** is not returned to the system at once: the most recent one always stays
   committed, the others return all their memory except the first 64 KB after a second and wait until
   a new arena is needed - the addresses stay with them. When a thread exits, up to 4 of the most recent
-  ones stay committed.
+  ones stay committed. An arena that empties while no other free chunk and no other empty arena is
+  left stays in the free bins: a thread that allocates and frees one medium block at a time does not
+  take its only arena out of the bins and back on every block (11 % on such a loop).
 
 The boundary between small and medium blocks is 16 KB. With 8 KB, blocks of 8-16 KB would get an
 exact fit and the peak for 1.5 million blocks of 9000 and 13000 bytes would be 13.0 and 18.7 GB
